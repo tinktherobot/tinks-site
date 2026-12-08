@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Orb Arena — 4 players, 60 seconds</title>
+<style>
+  :root { --ink:#e8f4ff; --dim:#7f93a8; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:#05070d; overflow:hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:var(--ink); }
+  #c { display:block; width:100vw; height:100vh; touch-action:none; }
+  .panel { position:fixed; pointer-events:none; }
+  #top { top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:flex-start; padding:14px 18px; }
+  #timer { font-size:52px; font-weight:700; letter-spacing:-2px; text-shadow:0 0 22px #46e0ff88; font-variant-numeric:tabular-nums; }
+  #room { font-size:12px; color:var(--dim); margin-top:2px; letter-spacing:1px; }
+  #board { text-align:right; font-size:14px; line-height:1.5; }
+  #board div { text-shadow:0 0 12px #000a; }
+  #board .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+  #board .me { color:#fff; font-weight:700; }
+  #board .s { color:var(--dim); }
+  #tip { bottom:10px; left:0; right:0; text-align:center; font-size:12px; color:#54677d; }
+  #banner { inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column;
+    background:radial-gradient(circle at 50% 45%, #0b1626ee, #04060bee); text-align:center; padding:24px; }
+  #banner h1 { font-size:clamp(26px,6vw,54px); margin:0 0 6px; letter-spacing:-1px; text-shadow:0 0 30px #46e0ff66; }
+  #banner p { color:var(--dim); margin:4px 0; font-size:14px; line-height:1.6; }
+  #banner a { color:#5fd7ff; }
+  #banner.hide { display:none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="panel" id="top">
+  <div><div id="timer">60</div><div id="room"></div></div>
+  <div id="board"></div>
+</div>
+<div class="panel" id="tip">WASD / arrows — or drag. Grab the orbs. Highest score at 0:00 wins.</div>
+<div class="panel" id="banner">
+  <h1>Orb Arena</h1>
+  <p id="banner-sub">connecting…</p>
+  <p>share the url with up to 3 friends — same link, same room</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+(function () {
+"use strict";
+var W = 1200, H = 760, DURATION = 60000, ORBS = 40, RADIUS = 15, SPEED = 340;
+
+var cv = document.getElementById("c");
+var ctx = cv.getContext("2d");
+var pad = { s: 1, x: 0, y: 0 };
+
+function fit() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var w = window.innerWidth, h = window.innerHeight;
+  cv.width = Math.floor(w * dpr); cv.height = Math.floor(h * dpr);
+  pad.s = Math.min(w / W, h / H) * dpr;
+  pad.x = (cv.width - W * pad.s) / 2;
+  pad.y = (cv.height - H * pad.s) / 2;
+  ctx.setTransform(1, 0, 0, 1, pad.x, pad.y);
+  ctx.scale(pad.s, pad.s);
+}
+window.addEventListener("resize", fit);
+
+/* ---- identity ---- */
+var ADJ = ["Swift","Grim","Neon","Quiet","Lucky","Rusty","Velvet","Cosmic","Salty","Mellow","Feral","Golden","Lucid","Amber"];
+var NOUN = ["Otter","Badger","Kestrel","Cactus","Comet","Wombat","Heron","Marmot","Lantern","Vulture","Turnip","Yeti","Magpie","Pike"];
+function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+var myName = pick(ADJ) + " " + pick(NOUN);
+var myId = Math.random().toString(36).slice(2, 9);
+var HUE = { me: Math.random() * 360 };
+
+var room = (location.hash.replace(/[#!]/g, "") || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "main";
+document.getElementById("room").textContent = "room: " + room;
+
+/* ---- world ---- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    var t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+var orbs = [], eaten = new Set();
+function buildOrbs(seed) {
+  var r = mulberry32(seed | 0);
+  orbs = []; eaten = new Set();
+  for (var i = 0; i < ORBS; i++) {
+    orbs.push({ id: i, x: 70 + r() * (W - 140), y: 70 + r() * (H - 140), ph: r() * 6.283 });
+  }
+}
+
+var me = { x: W / 2, y: H / 2, score: 0 };
+var players = {}; // id -> {id,name,x,y,score,hue,seen}
+var keys = {};
+var pointer = null;
+var startAt = 0, running = false, finished = false, finishAt = 0;
+var curSeed = null, hostMode = false, mySeed = null, off = Infinity;
+
+/* ---- input ---- */
+window.addEventListener("keydown", function (e) {
+  keys[e.key.toLowerCase()] = true;
+  if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+});
+window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+function pt(e) {
+  var r = cv.getBoundingClientRect(), dpr = cv.width / r.width;
+  return { x: ((e.clientX - r.left) * dpr - pad.x) / pad.s, y: ((e.clientY - r.top) * dpr - pad.y) / pad.s };
+}
+cv.addEventListener("pointerdown", function (e) { cv.setPointerCapture(e.pointerId); pointer = pt(e); });
+cv.addEventListener("pointermove", function (e) { if (pointer) pointer = pt(e); });
+cv.addEventListener("pointerup", function () { pointer = null; });
+cv.addEventListener("pointercancel", function () { pointer = null; });
+
+/* ---- networking ---- */
+var BASE = "tink/orbarena/v1/" + room;
+var client = mqtt.connect("wss://broker.emqx.io:8084/mqtt", {
+  clientId: "orb_" + myId, clean: true, keepalive: 30, reconnectPeriod: 2500, connectTimeout: 8000
+});
+var online = false, seedSeen = false, adopted = 0, published = 0;
+
+client.on("connect", function () {
+  online = true;
+  client.subscribe(BASE + "/#", { qos: 0 });
+  setTimeout(function () { if (!seedSeen) becomeHost(); }, 2000);
+});
+client.on("offline", function () { online = false; });
+client.on("error", function () { /* broker grumbles; reconnect is automatic */ });
+
+function becomeHost() {
+  if (hostMode) return;
+  hostMode = true;
+  mySeed = { t: Date.now(), s: (Math.random() * 1e9) | 0, h: myId };
+  publishSeed();
+  setInterval(function () { if (hostMode && mySeed) publishSeed(); }, 1000);
+}
+function publishSeed() {
+  if (!mySeed) return;
+  // keep the round rolling: new seed once the old one is done and a moment has passed
+  if (Date.now() - mySeed.t > DURATION + 12000) mySeed = { t: Date.now(), s: (Math.random() * 1e9) | 0, h: myId };
+  client.publish(BASE + "/seed", JSON.stringify(mySeed), { qos: 0, retain: true });
+}
+function adopt(p) {
+  if (!p || typeof p.t !== "number" || typeof p.s !== "number") return;
+  off = Math.min(off, Date.now() - p.t);
+  if (curSeed && curSeed.t === p.t && curSeed.s === p.s) return;
+  if (hostMode && mySeed && (p.t > mySeed.t)) return; // we host this round
+  if (hostMode && mySeed && p.t <= mySeed.t && p.h !== myId) hostMode = false;
+  curSeed = { t: p.t, s: p.s, h: p.h || "" };
+  buildOrbs(p.s);
+  me.score = 0; me.x = W / 2; me.y = H / 2;
+  startAt = p.t + off;
+  running = true; finished = false;
+}
+
+client.on("message", function (topic, buf) {
+  var p;
+  try { p = JSON.parse(buf.toString()); } catch (e) { return; }
+  var leaf = topic.slice(BASE.length + 1);
+  if (leaf === "seed") {
+    seedSeen = true;
+    if (!curSeed || p.t <= curSeed.t + 400) adopt(p);
+    if (hostMode && curSeed && curSeed.h !== myId && curSeed.t <= (mySeed ? mySeed.t : 0)) hostMode = false;
+  } else if (leaf === "state") {
+    if (!p || !p.i || p.i === myId) return;
+    var pl = players[p.i];
+    if (!pl) { pl = players[p.i] = { id: p.i, hue: (parseInt(p.i, 36) % 360) }; }
+    pl.name = String(p.n || "?").slice(0, 18);
+    pl.x = +p.x; pl.y = +p.y; pl.seen = Date.now();
+    if (typeof p.s === "number" && p.s > (pl.score || 0)) pl.score = p.s;
+  } else if (leaf === "eat") {
+    if (!p || typeof p.e !== "number") return;
+    eaten.add(p.e);
+    if (p.b !== myId && players[p.b]) { /* their own state carries the score */ }
+  }
+});
+
+var lastSent = 0;
+function send(now) {
+  if (!online || now - lastSent < 90) return;
+  lastSent = now;
+  client.publish(BASE + "/state", JSON.stringify({
+    i: myId, n: myName, x: Math.round(me.x), y: Math.round(me.y), s: me.score
+  }), { qos: 0 });
+}
+
+/* ---- loop ---- */
+var prev = performance.now(), t0 = prev;
+function frame(now) {
+  var dt = Math.min((now - prev) / 1000, 0.05);
+  prev = now;
+
+  var left = startAt ? startAt + DURATION - now : DURATION;
+  if (startAt && left <= 0 && !finished) { finished = true; finishAt = now; running = false; }
+  var live = startAt > 0 && !finished;
+
+  if (live) {
+    var vx = 0, vy = 0;
+    if (keys["a"] || keys["arrowleft"]) vx -= 1;
+    if (keys["d"] || keys["arrowright"]) vx += 1;
+    if (keys["w"] || keys["arrowup"]) vy -= 1;
+    if (keys["s"] || keys["arrowdown"]) vy += 1;
+    if (pointer) {
+      var dx = pointer.x - me.x, dy = pointer.y - me.y, d = Math.hypot(dx, dy);
+      if (d > 8) { vx = dx / d; vy = dy / d; }
+    }
+    var m = Math.hypot(vx, vy);
+    if (m > 0) { me.x += (vx / m) * SPEED * dt; me.y += (vy / m) * SPEED * dt; }
+    me.x = Math.max(RADIUS, Math.min(W - RADIUS, me.x));
+    me.y = Math.max(RADIUS, Math.min(H - RADIUS, me.y));
+
+    for (var i = 0; i < orbs.length; i++) {
+      var o = orbs[i];
+      if (eaten.has(o.id)) continue;
+      if (Math.hypot(o.x - me.x, o.y - me.y) < RADIUS + 12) {
+        eaten.add(o.id);
+        me.score++;
+        client.publish(BASE + "/eat", JSON.stringify({ e: o.id, b: myId }), { qos: 0 });
+      }
+    }
+  }
+
+  send(now);
+  draw(now, live, left);
+  requestAnimationFrame(frame);
+}
+
+function draw(now, live, left) {
+  ctx.clearRect(-pad.x / pad.s, -pad.y / pad.s, cv.width / pad.s, cv.height / pad.s);
+  // arena
+  var g = ctx.createRadialGradient(W / 2, H / 2, 60, W / 2, H / 2, Math.max(W, H) * 0.75);
+  g.addColorStop(0, "#0a1626"); g.addColorStop(1, "#04060c");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "#12233a"; ctx.lineWidth = 1;
+  for (var x = 0; x <= W; x += 60) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (var y = 0; y <= H; y += 60) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  ctx.strokeStyle = "#1d3a5c"; ctx.lineWidth = 3; ctx.strokeRect(1.5, 1.5, W - 3, H - 3);
+
+  // orbs
+  ctx.save();
+  for (var i = 0; i < orbs.length; i++) {
+    var o = orbs[i];
+    if (eaten.has(o.id)) continue;
+    var pulse = 1 + 0.18 * Math.sin(now / 320 + o.ph);
+    ctx.shadowBlur = 26; ctx.shadowColor = "#4ce6ff";
+    ctx.fillStyle = "#9df4ff";
+    ctx.beginPath(); ctx.arc(o.x, o.y, 8 * pulse, 0, 6.2832); ctx.fill();
+    ctx.shadowBlur = 0; ctx.fillStyle = "#eafeff";
+    ctx.beginPath(); ctx.arc(o.x, o.y, 3, 0, 6.2832); ctx.fill();
+  }
+  ctx.restore();
+
+  // players
+  var list = [{ id: myId, name: myName, x: me.x, y: me.y, score: me.score, hue: HUE.me, mine: true }];
+  var now2 = Date.now();
+  for (var k in players) {
+    var p = players[k];
+    if (!p.seen || now2 - p.seen > 4000) continue;
+    list.push({ id: p.id, name: p.name, x: p.x, y: p.y, score: p.score || 0, hue: p.hue, mine: false });
+  }
+  list.forEach(function (p, idx) {
+    var col = "hsl(" + p.hue + ",85%,62%)";
+    ctx.save();
+    ctx.shadowBlur = 24; ctx.shadowColor = col;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, RADIUS, 0, 6.2832); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = "#04060c";
+    ctx.beginPath(); ctx.arc(p.x, p.y, RADIUS * 0.42, 0, 6.2832); ctx.fill();
+    ctx.font = "600 14px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.fillStyle = p.mine ? "#ffffff" : "#b6cbe0";
+    ctx.fillText(p.name + (p.mine ? " (you)" : ""), p.x, p.y - RADIUS - 10);
+  });
+
+  // hud
+  var secs = Math.max(0, Math.ceil(left / 1000));
+  document.getElementById("timer").textContent = startAt ? String(secs) : "…";
+  document.getElementById("timer").style.color = secs <= 10 ? "#ff6b6b" : "var(--ink)";
+  list.sort(function (a, b) { return b.score - a.score; });
+  var html = "";
+  list.forEach(function (p, i) {
+    html += '<div class="' + (p.mine ? "me" : "") + '"><span class="dot" style="background:hsl(' + p.hue + ',85%,62%)"></span>' +
+      (i + 1) + ". " + esc(p.name) + ' <span class="s">' + p.score + "</span></div>";
+  });
+  document.getElementById("board").innerHTML = html;
+
+  var banner = document.getElementById("banner"), sub = document.getElementById("banner-sub");
+  if (!online) { banner.classList.remove("hide"); sub.textContent = "reaching the broker…"; }
+  else if (!startAt) { banner.classList.remove("hide"); sub.textContent = "waiting for the round to start…"; }
+  else if (finished) {
+    banner.classList.remove("hide");
+    var you = list.findIndex(function (p) { return p.mine; });
+    sub.textContent = "you placed " + (you + 1) + " of " + list.length + " with " + me.score + " orbs — next round starts in a moment";
+  } else banner.classList.add("hide");
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]; }); }
+
+/* ---- boot ---- */
+if (!location.hash) history.replaceState(null, "", "#" + room);
+fit();
+buildOrbs(Math.random() * 1e9 | 0);
+requestAnimationFrame(function (t) { prev = t; frame(t); });
+})();
+</script>
+</body>
+</html>
